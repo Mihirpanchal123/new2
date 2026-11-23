@@ -80,7 +80,22 @@ const MStory = (() => {
     await J.say('{NAME}! Are you awake? The festival\'s starting - and Professor Okafor is waiting for you in the square!', { name: 'Mom (downstairs)', look: 'mom' });
     J.set('intro');
   });
-  on('m1mom', { sets: ['shoes'] }, async (J, n) => {
+  // Lantern Night ends in your bed: the lighthouse goes out at midnight and you wake up to the same day again (the
+  // lost day). The bed in your room starts it; so does Mom, once you've battled Juno, so nobody is stuck wondering
+  // where to go after the pier.
+  async function bedtime(J) {
+    const sp = J.get('mystarter');
+    await J.say(['You lie in bed with the window open. Outside, the whole village is singing.', 'At midnight, a thousand paper lanterns rise over the harbour like slow golden stars.',
+      'And then the Tidemark lighthouse begins to blaze, brighter than you have ever seen it...']);
+    await J.fade(async () => { await J.wait(400); });
+    await J.say(['...it flickers.', '...and goes out.', 'A cold, grey hush falls over Tidemark. The singing stops mid-note.', `Beside you, ${J.dname(sp)} is growling at the window, its fur on end.`]);
+    await J.fade(async () => { await J.heal(false); await J.wait(800); });
+    await J.say('{NAME}! Wake up, sleepyhead! It\'s Lantern Night today - your birthday! Professor Okafor is giving out partners tonight!', { name: 'Mom (downstairs)', look: 'mom' });
+    await J.say([`...Today? But Lantern Night was yesterday.`, `${J.dname(sp)} looks up at you. It remembers too.`]);
+    J.set('lostday');
+    await J.chapter('Chapter 1', 'The Day That Didn\'t Happen');
+  }
+  on('m1mom', { sets: ['shoes', 'lostday'] }, async (J, n) => {
     if (!J.flag('shoes')) {
       await J.say(['There you are! Happy Lantern Night, sweetheart. And happy birthday!', 'You know the tradition - every child born on Lantern Night gets a partner Pokémon from the Professor on their big day.'], n);
       await J.say('Oh, and these are from me. You\'re always running everywhere anyway.', n);
@@ -89,17 +104,26 @@ const MStory = (() => {
       J.set('shoes'); return;
     }
     if (!J.flag('starter')) return J.say('The square is just south of here, under the lanterns. Go on!', n);
-    if (!J.flag('lostday')) return J.say(['Look at you, with a partner of your own! Be home before midnight - the lighthouse is the best part.'], n);
+    if (!J.flag('juno1')) return J.say(['Look at you, with a partner of your own! Juno\'s waiting for you down at the pier - go on, then come home before midnight.'], n);
+    if (!J.flag('lostday')) {
+      // back from the pier: Mom sends you up to bed herself, and the night plays out in your room
+      await J.say(['There you are! Look at the time - it\'s nearly midnight.', 'Straight up to bed with you. Leave the window open - you can watch the lighthouse from your pillow.'], n);
+      await J.warp('home2f', 2, 2, 'left');
+      return bedtime(J);
+    }
     if (!J.flag('notebook')) return J.say(['Happy Lantern Night, sweetheart! And happy birthday! Professor Okafor is giving out partners tonight - oh!', 'Where did that Pokémon come from? Did someone give you a present early?'], n);
     if (!J.flag('relit1')) return J.say('You look worried. Is something wrong? ...You can tell me. I\'ll believe you. I think.', n);
     if (!J.flag('ch2')) return J.say(['Last night... I remember now. You came home so happy with your partner, and I made your favourite stew.', 'How could I forget a day like that? How could ALL of us forget?'], n);
     return J.say(J.pick(['Brassport! My little {NAME}, off to the big city. Write to me - and don\'t let anyone take your memories, okay?', 'Rest whenever you need to. Your bed is always made.']), n);
   });
   on('m1stay', { needs: ['!notebook'] }, async J => {
-    await J.say(J.flag('lostday') ? 'Something is very wrong in Tidemark. Better find out what before going anywhere.' : 'It\'s Lantern Night! The whole village is here in town - no need to go anywhere tonight.');
+    await J.say(J.flag('lostday') ? 'Something is very wrong in Tidemark. Better find out what before going anywhere.'
+      : J.flag('juno1') ? 'It\'s late - time to go home to bed. Your house is the one at the top-left of town; your room is up the stairs.'
+      : 'It\'s Lantern Night! The whole village is here in town - no need to go anywhere tonight.');
     await J.playerWalk('down', 1);
   });
   on('m1okFestival', { needs: ['intro'], sets: ['starter', 'dex'] }, async (J, n) => {
+    if (J.flag('starter') && J.flag('juno1') && !J.flag('lostday')) return J.say(['What a battle! Now home to bed, birthday trainer - your house is at the top-left of town, and your room is up the stairs.', 'Leave the window open. At midnight, watch the lighthouse.'], n);
     if (J.flag('starter')) return J.say(['Go and say hello to Juno at the pier. She\'s been bouncing on her heels all evening.', 'And {NAME}... tonight, watch the lighthouse at midnight. It\'s a sight you\'ll remember forever.'], n);
     await J.say(['Ah, the birthday trainer! Happy Lantern Night, {NAME}.', 'I\'m Amara Okafor. I study how Pokémon move through time - the Pokémon that remember things before they happen, or long after.',
       'And every Lantern Night, I keep a promise this village made long ago: a child born tonight gets a partner to walk with.', 'Choose well. A partner remembers you even when the world forgets.'], n);
@@ -124,22 +148,13 @@ const MStory = (() => {
     await J.fade(() => J.hideNpc('juno'));
     J.set('juno1');
     await J.heal(false);
-    await J.say('Your Pokémon had a rest by the water. It\'s getting late - home to bed, and watch the lighthouse at midnight.');
+    await J.say(['Your Pokémon had a rest by the water. It\'s getting late - time to go home to bed.', 'Your house is at the top-left of town. Go upstairs to your room and press A on your bed, then watch the lighthouse at midnight.']);
   });
   on('m1bed', { needs: ['juno1'], sets: ['lostday'] }, async J => {
     if (!J.flag('starter')) return J.say('Sleep? On Lantern Night? Not a chance - the festival is outside!');
     if (!J.flag('juno1')) return J.say('Juno is waiting at the pier. Better not keep her waiting - she\'ll never let you hear the end of it.');
     if (J.flag('lostday')) { await J.say('You lie down for a short nap...'); await J.heal(true); return J.say('You and your Pokémon feel rested.'); }
-    const sp = J.get('mystarter');
-    await J.say(['You lie in bed with the window open. Outside, the whole village is singing.', 'At midnight, a thousand paper lanterns rise over the harbour like slow golden stars.',
-      'And then the Tidemark lighthouse begins to blaze, brighter than you have ever seen it...']);
-    await J.fade(async () => { await J.wait(400); });
-    await J.say(['...it flickers.', '...and goes out.', 'A cold, grey hush falls over Tidemark. The singing stops mid-note.', `Beside you, ${J.dname(sp)} is growling at the window, its fur on end.`]);
-    await J.fade(async () => { await J.heal(false); await J.wait(800); });
-    await J.say('{NAME}! Wake up, sleepyhead! It\'s Lantern Night today - your birthday! Professor Okafor is giving out partners tonight!', { name: 'Mom (downstairs)', look: 'mom' });
-    await J.say([`...Today? But Lantern Night was yesterday.`, `${J.dname(sp)} looks up at you. It remembers too.`]);
-    J.set('lostday');
-    await J.chapter('Chapter 1', 'The Day That Didn\'t Happen');
+    return bedtime(J);
   });
 
   // =====================================================================
