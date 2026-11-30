@@ -21,22 +21,44 @@ async function build(story, vo) {
     const lead = s.lead ?? (lines.length ? 0.3 : 0);
     let at = lead; const L = [];
     for (let k = 0; k < lines.length; k++) {
+      // skip: the line stays in the voiced take (so the cached take is reused) but is left out of the reel; it keeps
+      // a zero-length slot at this point of the timeline, so scenes that ask for its time still get one
+      if (lines[k].skip) { L.push({ a: at, b: at, text: '', words: [], buf: null, voice: 'skip' }); continue; }
       if (lines[k].silent) { // a caption without a voice (e.g. knocks): its words are spread over `dur`
         const a = at + (lines[k].delay || 0), d = lines[k].dur || 2, ws = lines[k].text.replace(/\*/g, '').split(/\s+/).filter(Boolean);
-        const Ls = { a, b: a + d, text: lines[k].text, words: ws.map((w, j) => ({ w, t: (lines[k].times?.[j] ?? j * d / ws.length), d: d / ws.length })), buf: null, voice: 'silent' };
+        const Ls = { nosub: lines[k].nosub, a, b: a + d, text: lines[k].text, words: ws.map((w, j) => ({ w, t: (lines[k].times?.[j] ?? j * d / ws.length), d: d / ws.length })), buf: null, voice: 'silent' };
         L.push(Ls); at = a + d + (lines[k].gap ?? s.gap ?? 0.3); continue;
       }
       const v = vo[`${i}-${k}`]; if (!v) throw new Error(`no voiceover for shot ${i} line ${k}`);
-      const buf = await decode(v.url);
+      let buf = await decode(v.url), shift = 0;
+      // story.trimVo = margin (s): cut each line's leading/trailing silence down to that margin (separately voiced lines flow continuously)
+      if (story.trimVo != null) {
+        const d = buf.getChannelData(0), sr = buf.sampleRate; let pk = 0; for (let j = 0; j < d.length; j++) pk = Math.max(pk, Math.abs(d[j]));
+        const thr = pk * 0.04, m = Math.round(sr * story.trimVo); let i0 = 0, i1 = d.length - 1; while (i0 < d.length && Math.abs(d[i0]) < thr) i0++; while (i1 > i0 && Math.abs(d[i1]) < thr) i1--;
+        i0 = Math.max(0, i0 - m); i1 = Math.min(d.length, i1 + m);
+        if (i1 - i0 > sr * 0.2) { const nb = new AudioBuffer({ length: i1 - i0, sampleRate: sr, numberOfChannels: buf.numberOfChannels }); for (let ch = 0; ch < buf.numberOfChannels; ch++) nb.copyToChannel(buf.getChannelData(ch).subarray(i0, i1), ch); shift = i0 / sr; buf = nb; }
+      }
       const a = lines[k].at != null ? Math.max(0, lines[k].at - ((v.words && v.words[0]?.t) || 0)) : at + (lines[k].delay || 0);   // at: the speech starts exactly then
       const rate = lines[k].fx?.rate || 1;
-      L.push({ fx: lines[k].fx, a, b: a + buf.duration / rate, text: lines[k].text.replace(/\s*\|{1,3}\s*/g, ' ').trim(), words: v.words, buf, voice: lines[k].voice || 'nar' });
+      // wordTimes: a line can correct the voice's word timestamps (seconds from the line start, one per word) when they are off
+      const words = (lines[k].wordTimes ? (v.words || []).map((w, j) => ({ ...w, t: lines[k].wordTimes[j] ?? w.t })) : (v.words || [])).map(w => shift ? { ...w, t: Math.max(0, w.t - shift) } : w);
+      L.push({ fx: lines[k].fx, a, b: a + buf.duration / rate, text: lines[k].text.replace(/\s*\|{1,3}\s*/g, ' ').trim(), words, buf, voice: lines[k].voice || 'nar' });
       at = a + buf.duration / rate + (lines[k].gap ?? s.gap ?? 0.3);
     }
     const dur = Math.max(s.min ?? 2.5, (L.length ? L[L.length - 1].b : 0) + (s.tail ?? 0.45));
     shots.push({ ...s, i, start: T, dur, lines: L });
-    for (const l of L) { if (l.buf) voice.push({ buffer: l.buf, at: T + l.a, gain: (s.voGain ?? 1) * (l.fx?.gain ?? 1), fx: l.fx }); subs.push(...chunks(l, T, story.subStyle)); }
+    for (const l of L) { if (l.buf) voice.push({ buffer: l.buf, at: T + l.a, gain: (s.voGain ?? 1) * (l.fx?.gain ?? 1), fx: l.fx }); if (!l.nosub) subs.push(...chunks(l, T, story.subStyle)); }   // nosub: the line is shown some other way (an end card)
     T += dur;
+  }
+  // a ready-made voice track (e.g. the original audio of a skit being remade) goes into the mix as it is, and its loudness
+  // (100 times a second, in dB) becomes story.env, which drives the lip-sync (face.mjs lipsync())
+  if (story.track) {
+    const buf = await decode(story.track), at0 = story.trackAt || 0;
+    voice.push({ buffer: buf, at: at0, gain: story.trackGain ?? 1 });
+    const d = buf.getChannelData(0), hop = Math.round(buf.sampleRate / 100), v = new Float32Array(Math.ceil(d.length / hop));
+    for (let i = 0; i < v.length; i++) { let s = 0; const a = i * hop, b = Math.min(d.length, a + hop * 2); for (let j = a; j < b; j++) s += d[j] * d[j]; v[i] = 10 * Math.log10(s / Math.max(1, b - a) + 1e-10); }
+    const so = Array.from(v).sort((x, y) => x - y);
+    story.env = { rate: 100, v, at: at0, floor: so[Math.floor(so.length * 0.2)] + 6, peak: so[Math.floor(so.length * 0.98)] };
   }
   const end = { start: T, dur: story.endCard === false ? 0 : (story.endDur ?? 3.3) };   // endCard:false = the reel loops straight back to its start
   const at = id => shots.find(s => s.id === id) || shots[id];
@@ -74,6 +96,19 @@ function chunks(line, T0, st = {}) {
   });
   push();
   return out.map((ws, k) => ({ words: ws, a: ws[0].t - 0.08, b: k < out.length - 1 ? out[k + 1][0].t - 0.08 : T0 + line.b + 0.45 }));
+}
+// the channel handle, small in the top-left corner of every frame (and the cover). It sits below Instagram's top bar
+// and away from the right-side buttons. A story can change it with `handle: '@x'`, hide it with `handle: false`, or move
+// it with `handleAt: [x, y]` (when its own overlay, e.g. a CCTV HUD, uses that corner); a shot can hide it with `noHandle: true`.
+export const CHANNEL = '@unfiltered.80s';
+function handle(c, h = CHANNEL, at = [26, 116]) {
+  if (!h) return;
+  c.save(); c.font = `800 15px ${FONT}`; c.textAlign = 'left'; c.textBaseline = 'middle';
+  const [x, y] = at;
+  c.shadowColor = 'rgba(0,0,0,0.85)'; c.shadowBlur = 6;
+  c.fillStyle = 'rgba(239,111,94,0.85)'; c.beginPath(); c.arc(x + 4, y, 4, 0, Math.PI * 2); c.fill();   // a small coral dot
+  c.fillStyle = 'rgba(255,255,255,0.72)'; c.fillText(h, x + 14, y + 1);
+  c.restore();
 }
 function drawSubs(c, subs, T, Y = SUB.y, st = {}) {
   const ch = subs.find(s => T >= s.a && T < s.b); if (!ch) return;
@@ -177,6 +212,7 @@ function makeRenderer(story, tl) {
     c.setTransform(PX, 0, 0, PX, 0, 0);
     finish(c, null, { grade: shot.grade || story.grade, vignette: shot.vignette ?? story.vignette, grain: story.grain });
     if (story.overlay) { c.save(); story.overlay(c, T, shot); c.restore(); }   // e.g. a paper texture over the frame
+    if (!shot.noHandle) handle(c, story.handle, story.handleAt);
     // the hook title over the first seconds
     if (story.title && T < (story.titleOut ?? 4.2)) {
       const k = ease.back(seg(T, 0.25, 0.8)), out = 1 - seg(T, (story.titleOut ?? 4.2) - 0.5, story.titleOut ?? 4.2);
@@ -184,7 +220,8 @@ function makeRenderer(story, tl) {
       title(c, story.title, 0, 0, story.titleSize ?? 40, { col: story.titleCol || '#fff', max: 470 });
       c.restore();
     }
-    if (fo.cover) { // the cover: no subtitles, the title big at the top
+    if (fo.cover && story.coverPlain) { /* the cover frame already carries its own text (e.g. the riddle series' hook frame) */ }
+    else if (fo.cover) { // the cover: no subtitles, the title big at the top
       c.save(); c.fillStyle = lin(c, 0, 0, 0, 360, [[0, 'rgba(0,0,0,0.55)'], [1, 'rgba(0,0,0,0)']]); c.fillRect(0, 0, W, 360); c.restore();
       title(c, story.title, W / 2, 170, 46, { col: story.accent || '#ffd84a', max: 480 });
     } else if (!shot.noSubs) drawSubs(c, tl.subs, T, story.subY ?? SUB.y, story.subStyle);

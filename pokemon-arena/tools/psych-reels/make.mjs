@@ -16,7 +16,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { sarvamKey, voiceLine, voiceScript, phrases } from './voice.mjs';
+import { sarvamKey, voiceLine, voiceScript, phrases, elevenKey, elevenVoiceId, voiceScriptEleven } from './voice.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, '../..');
@@ -32,6 +32,7 @@ const t0 = Date.now(), stamp = () => ((Date.now() - t0) / 1000).toFixed(0).padSt
 // ------------------------------------------------------------------ voices
 const KEY = sarvamKey(ROOT);
 const ENGINE = String(arg('engine', KEY ? 'sarvam' : 'edge'));
+const EKEY = elevenKey(ROOT), voiceIds = {};   // ElevenLabs, for stories with engine: 'eleven' (voice.mjs)
 // Sarvam Bulbul v3 speakers (audition.mjs plays them all); pace 1 = normal speed
 export const VOICES = {
   nar: { speaker: 'varun', pace: 1.0, temperature: 0.5 },     // the storyteller
@@ -49,10 +50,28 @@ const EDGE = {
 };
 async function makeVoice(n, story) {
   fs.mkdirSync(VO, { recursive: true });
-  if (ENGINE === 'sarvam' && !KEY) { console.log('no Sarvam key: set SARVAM_API_KEY or put it in pokemon-arena/.env (or use --engine=edge)'); process.exit(2); }
+  // stories that bring their own voice track (story.track) may have nothing left to voice: then no key is needed
+  const needsVoice = story.shots.some(s => (s.vo == null ? [] : [].concat(s.vo)).some(l => !(l && typeof l === 'object' && l.silent)));
+  if (needsVoice && story.engine !== 'eleven' && ENGINE === 'sarvam' && !KEY) { console.log('no Sarvam key: set SARVAM_API_KEY or put it in pokemon-arena/.env (or use --engine=edge)'); process.exit(2); }
   const ext = ENGINE === 'sarvam' ? '.wav' : '.mp3';
   const todo = [], index = {}, takes = [];
-  story.shots.forEach((s, i) => {
+  // ElevenLabs stories: each voice's lines in a shot are read in one natural take, then cut back into lines
+  if (story.engine === 'eleven') {
+    if (!EKEY) { console.log('no ElevenLabs key: set ELEVENLABS_API_KEY or put it in pokemon-arena/.env'); process.exit(2); }
+    const voiceOf = async vk => { const V = { ...(story.voices?.[vk] || story.voices?.nar) }; if (!V.voiceId) V.voiceId = voiceIds[V.voice] ||= await elevenVoiceId(EKEY, V.voice); delete V.voice; return V; };
+    for (const [i, s] of story.shots.entries()) {
+      const lines = s.vo == null ? [] : (Array.isArray(s.vo) ? s.vo : [s.vo]).map(l => typeof l === 'string' ? { text: l } : l);
+      const byVoice = {}; lines.forEach((l, k) => { if (!l.silent) (byVoice[l.voice || 'nar'] ||= []).push(k); });
+      for (const [vk, ks] of Object.entries(byVoice)) {
+        const V = await voiceOf(vk), texts = ks.map(k => lines[k].text), tighten = s.oneTake?.tighten ?? story.tighten ?? 0.4;
+        const sig = JSON.stringify(['eleven', V, texts, tighten]), ids = ks.map(k => `s${n}-${String(i).padStart(2, '0')}-${k}`);
+        const fresh = ids.every(id => { const js = path.join(VO, id + '.json'); return fs.existsSync(js) && fs.existsSync(path.join(VO, id + '.wav')) && JSON.parse(fs.readFileSync(js, 'utf8')).sig === sig; });
+        if (REVOICE || !fresh) takes.push({ ids, texts, V, sig, tighten, eleven: vk });
+        ids.forEach((id, j) => { index[`${i}-${ks[j]}`] = { id, ext: '.wav' }; });
+      }
+    }
+  }
+  if (story.engine !== 'eleven') story.shots.forEach((s, i) => {
     const lines = s.vo == null ? [] : (Array.isArray(s.vo) ? s.vo : [s.vo]).map(l => typeof l === 'string' ? { text: l } : l);
     if (s.oneTake && ENGINE === 'sarvam') {
       const silent = new Set(lines.map((l, k) => l.silent ? k : -1).filter(k => k >= 0)); // each voice's lines are read in one natural take, then cut back into lines
@@ -60,17 +79,19 @@ async function makeVoice(n, story) {
       for (const [vk, ks] of Object.entries(byVoice)) {
         const pace = s.oneTake.paces?.[vk] ?? s.oneTake.pace;
         const V = { ...VOICES[vk], ...(story.voices?.[vk] || {}), ...(pace ? { pace } : {}) };
-        const texts = ks.map(k => lines[k].text), tighten = s.oneTake.tighten ?? 0.5;
-        const sig = JSON.stringify(['take', V, texts, tighten]);
+        const texts = ks.map(k => lines[k].text), tighten = s.oneTake.tighten ?? 0.5, align = s.oneTake.align || null;
+        const sig = JSON.stringify(['take', V, texts, tighten, ...(align ? [align] : [])]);
         const ids = ks.map(k => `s${n}-${String(i).padStart(2, '0')}-${k}`);
         const fresh = ids.every(id => { const js = path.join(VO, id + '.json'); return fs.existsSync(js) && fs.existsSync(path.join(VO, id + '.wav')) && JSON.parse(fs.readFileSync(js, 'utf8')).sig === sig; });
-        if (REVOICE || !fresh) takes.push({ ids, texts, V, sig, tighten });
+        if (REVOICE || !fresh) takes.push({ ids, texts, V, sig, tighten, align });
         ids.forEach((id, j) => { index[`${i}-${ks[j]}`] = { id, ext: '.wav' }; });
       }
       return;
     }
     lines.forEach((l, k) => {
-      const id = `s${n}-${String(i).padStart(2, '0')}-${k}`, vk = l.voice || 'nar';
+      if (l.silent) return;   // a caption without a voice
+      // l.voId: a fixed file name, so two variants of a reel (e.g. riddle6a / riddle6b) share the same voiced line
+      const id = l.voId || `s${n}-${String(i).padStart(2, '0')}-${k}`, vk = l.voice || 'nar';
       const V = ENGINE === 'sarvam' ? { ...VOICES[vk], ...(story.voices?.[vk] || {}), ...(l.speaker ? { speaker: l.speaker } : {}), ...(l.pace ? { pace: l.pace } : {}) } : { ...EDGE[vk], ...(l.rate ? { rate: l.rate } : {}), ...(l.pitch ? { pitch: l.pitch } : {}) };
       const audio = path.join(VO, id + ext), js = path.join(VO, id + '.json');
       const meta = fs.existsSync(js) ? JSON.parse(fs.readFileSync(js, 'utf8')) : null;
@@ -81,8 +102,9 @@ async function makeVoice(n, story) {
     });
   });
   for (const tk of takes) {
-    console.log(`${stamp()}  reel ${n}: one take of ${tk.texts.length} lines (${tk.V.speaker}, pace ${tk.V.pace})`);
-    const parts = await voiceScript(KEY, tk.texts, tk.V, path.join(VO, 'takes'), { tighten: tk.tighten });
+    console.log(`${stamp()}  reel ${n}: one take of ${tk.texts.length} lines (${tk.eleven ? `ElevenLabs "${tk.eleven}"` : `${tk.V.speaker}, pace ${tk.V.pace}`})`);
+    const parts = tk.eleven ? await voiceScriptEleven(EKEY, tk.texts, tk.V, path.join(VO, 'takes'), { tighten: tk.tighten, log: m => console.log(`${stamp()}  ${m}`) })
+      : await voiceScript(KEY, tk.texts, tk.V, path.join(VO, 'takes'), { tighten: tk.tighten, align: tk.align });
     parts.forEach((r, k) => { fs.writeFileSync(path.join(VO, tk.ids[k] + '.wav'), r.wav); fs.writeFileSync(path.join(VO, tk.ids[k] + '.json'), JSON.stringify({ text: tk.texts[k], sig: tk.sig, said: r.phrases, words: r.words }, null, 1), 'utf8'); });
   }
   if (todo.length) {

@@ -1,0 +1,14 @@
+{
+ "text": "217।",
+ "sig": "[\"take\",{\"speaker\":\"aditya_hi_conversational\",\"model\":\"bulbul:v4-flash\",\"pace\":0.9},[\"217।\"],0.6]",
+ "said": [
+  "217।"
+ ],
+ "words": [
+  {
+   "w": "217।",
+   "t": 0.01,
+   "d": 0.85
+  }
+ ]
+}
