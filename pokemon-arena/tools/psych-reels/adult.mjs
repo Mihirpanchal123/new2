@@ -191,8 +191,9 @@ const EXPR = {
   tired: { b: [0.08, -0.01, 0.08, -0.01], lid: 0.42, lt: 0.1, m: 'flat' },
 };
 function drawHead(c, J, P, st, u, lw, t) {
-  const po = P.pose || {}, fc = P.face || {}, ex = EXPR[fc.expr || 'neutral'] || EXPR.neutral, hu = 16 * u, L = lw / hu;
-  c.save(); c.translate(J.head[0], J.head[1]); c.rotate(J.lean + (po.headTilt || 0)); c.scale(hu, hu);
+  // style.headScale > 1 = a child (a bigger head on the same rig; the head moves up so the chin stays on the neck)
+  const hsc = st.headScale || 1, po = P.pose || {}, fc = P.face || {}, ex = EXPR[fc.expr || 'neutral'] || EXPR.neutral, hu = 16 * u * hsc, L = lw / hu;
+  c.save(); c.translate(J.head[0], J.head[1] - (hsc - 1) * 6 * u); c.rotate(J.lean + (po.headTilt || 0)); c.scale(hu, hu);
   const sk = st.skin, skS = mix(sk, '#4a2840', 0.32);
   // ear (behind the face outline), head, stubble
   cel(c, () => ell(c, -0.13, 0.05, 0.085, 0.12), sk, skS, [-0.02, 0.02], L);

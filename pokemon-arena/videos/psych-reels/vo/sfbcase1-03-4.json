@@ -1,0 +1,19 @@
+{
+ "text": "झोल है!",
+ "sig": "[\"take\",{\"speaker\":\"mani_hi_conversational\",\"model\":\"bulbul:v4-flash\",\"pace\":1,\"temperature\":0.5},[\"झोल है!\"],0,\"dtw\"]",
+ "said": [
+  "झोल है!"
+ ],
+ "words": [
+  {
+   "w": "झोल",
+   "t": 0,
+   "d": 0.46
+  },
+  {
+   "w": "है!",
+   "t": 0.46,
+   "d": 0.27
+  }
+ ]
+}

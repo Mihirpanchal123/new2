@@ -1,0 +1,19 @@
+{
+ "text": "बाद में!",
+ "sig": "[\"take\",{\"speaker\":\"mani_hi_conversational\",\"model\":\"bulbul:v4-flash\",\"pace\":1,\"temperature\":0.5},[\"बाद में!\"],0,\"dtw\"]",
+ "said": [
+  "बाद में!"
+ ],
+ "words": [
+  {
+   "w": "बाद",
+   "t": 0,
+   "d": 0.42
+  },
+  {
+   "w": "में!",
+   "t": 0.42,
+   "d": 0.24
+  }
+ ]
+}

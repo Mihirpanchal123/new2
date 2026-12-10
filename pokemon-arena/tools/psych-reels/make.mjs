@@ -22,7 +22,7 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, '../..');
 const OUT = path.join(ROOT, 'videos/psych-reels'), VO = path.join(OUT, 'vo');
 const arg = (k, d) => { const a = process.argv.find(x => x === '--' + k || x.startsWith('--' + k + '=')); return a ? (a.includes('=') ? a.slice(a.indexOf('=') + 1) : true) : d; };
-const FPS = Number(arg('fps', 60)), STILLS = arg('stills', false), SHOW = !!arg('show', false), REVOICE = !!arg('revoice', false), JOBS = Number(arg('jobs', 2));
+const FPS = Number(arg('fps', 60)), STILLS = arg('stills', false), SHOW = !!arg('show', false), REVOICE = !!arg('revoice', false), JOBS = Number(arg('jobs', 2)), WATCHDOG = Number(arg('watchdog', 180)) * 1000;   // --watchdog=600 for long videos (a 5-minute soundtrack mix takes longer)
 const ALL = fs.readdirSync(path.join(HERE, 'stories')).map(f => /^s(\d+)\.mjs$/.exec(f)).filter(Boolean).map(m => +m[1]).filter(n => n > 0).sort((a, b) => a - b);
 // a reel is a number (stories/sN.mjs) or a variant name like 10v2 (stories/s10v2.mjs)
 const want = String(arg('reel', 'all')) === 'all' ? ALL : String(arg('reel')).split(',').filter(x => fs.existsSync(path.join(HERE, 'stories', `s${x}.mjs`))).map(x => /^d+$/.test(x) ? +x : x);
@@ -71,7 +71,28 @@ async function makeVoice(n, story) {
       }
     }
   }
+  // story.oneTake: the narrator's lines ACROSS shots are read as one natural take per chapter (shot.take = 'A', 'B'...,
+  // default 'A'), then cut back into lines (each line still lives in its own shot)
+  const crossShot = new Set();
+  if (story.oneTake && story.engine !== 'eleven' && ENGINE === 'sarvam') {
+    const groups = {};
+    story.shots.forEach((s, i) => {
+      const lines = s.vo == null ? [] : (Array.isArray(s.vo) ? s.vo : [s.vo]).map(l => typeof l === 'string' ? { text: l } : l);
+      lines.forEach((l, k) => { if (!l.silent && !l.skip) (groups[s.take ?? 'A'] ||= []).push({ i, k, text: l.text }); });
+      if (lines.length) crossShot.add(i);
+    });
+    for (const items of Object.values(groups)) {
+      const V = { ...VOICES.nar, ...(story.voices?.nar || {}), ...(story.oneTake.pace ? { pace: story.oneTake.pace } : {}) };
+      const texts = items.map(x => x.text), tighten = story.oneTake.tighten ?? 0.5, align = story.oneTake.align || null;
+      const sig = JSON.stringify(['take', V, texts, tighten, ...(align ? [align] : [])]);
+      const ids = items.map(x => `s${n}-${String(x.i).padStart(2, '0')}-${x.k}`);
+      const fresh = ids.every(id => { const js = path.join(VO, id + '.json'); return fs.existsSync(js) && fs.existsSync(path.join(VO, id + '.wav')) && JSON.parse(fs.readFileSync(js, 'utf8')).sig === sig; });
+      if (REVOICE || !fresh) takes.push({ ids, texts, V, sig, tighten, align });
+      items.forEach((x, j) => { index[`${x.i}-${x.k}`] = { id: ids[j], ext: '.wav' }; });
+    }
+  }
   if (story.engine !== 'eleven') story.shots.forEach((s, i) => {
+    if (crossShot.has(i)) return;
     const lines = s.vo == null ? [] : (Array.isArray(s.vo) ? s.vo : [s.vo]).map(l => typeof l === 'string' ? { text: l } : l);
     if (s.oneTake && ENGINE === 'sarvam') {
       const silent = new Set(lines.map((l, k) => l.silent ? k : -1).filter(k => k >= 0)); // each voice's lines are read in one natural take, then cut back into lines
@@ -185,10 +206,10 @@ async function withBrowser(fn) {
     if (m.id && pending.has(m.id)) { pending.get(m.id)(m); pending.delete(m.id); }
   };
   await send('Runtime.enable'); await send('Page.enable');
-  await send('Page.navigate', { url: `http://127.0.0.1:${server.address().port}/` });
+  await send('Page.navigate', { url: `http://127.0.0.1:${server.address().port}/${fn.query || ''}` });   // ?land=1 = a landscape story
   for (let i = 0; i < 80; i++) { await sleep(200); if (await ev('!!window.__reels').catch(() => false)) break; }
   // a watchdog: no word from the page for 3 minutes = stuck
-  let dog; const stuck = new Promise((_, rej) => { waiters.add(rej); dog = setInterval(() => { if (Date.now() - last > 180000) rej(new Error('the page stopped responding (3 min)')); }, 5000); });
+  let dog; const stuck = new Promise((_, rej) => { waiters.add(rej); dog = setInterval(() => { if (Date.now() - last > WATCHDOG) rej(new Error(`the page stopped responding (${WATCHDOG / 60000} min)`)); }, 5000); });
   try { return await Promise.race([fn(ev), stuck]); }
   catch (e) { if (problems.length) console.log('  page problems:\n   ' + problems.slice(0, 6).join('\n   ')); throw e; }
   finally { clearInterval(dog); try { ws.close(); } catch (e) {} b.kill(); await sleep(300); try { fs.rmSync(profile, { recursive: true, force: true }); } catch (e) {} }
@@ -202,9 +223,10 @@ async function one(n) {
   const opts = { id: n, vo, fps: FPS, out: `${name}.mp4` };
   if (arg('audio-only', false)) opts.audioOnly = true;
   if (arg('cover-only', false)) opts.coverOnly = true;
+  if (arg('bitrate', false)) opts.bitrate = Number(arg('bitrate'));   // e.g. --bitrate=5000000 (long videos: a smaller file)
   if (STILLS) opts.stills = STILLS === true ? 'shots' : STILLS === 'shots' ? 'shots' : String(STILLS).split(',').map(Number);
   const job = async ev => ev(`__reels.render(${JSON.stringify(opts)})`);
-  job.log = log;
+  job.log = log; if (story.landscape) job.query = '?land=1';
   const r = await withBrowser(job);
   if (STILLS) log(`stills saved in videos/psych-reels/stills · ${r.total.toFixed(1)} s · shots ${JSON.stringify(r.shots)}`);
   else log(`saved videos/psych-reels/${name}.mp4 · ${r.total.toFixed(1)} s · ${r.frames} frames · ${(r.bytes / 1048576).toFixed(1)} MB · took ${r.secs.toFixed(0)} s`);

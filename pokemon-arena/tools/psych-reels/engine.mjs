@@ -1,6 +1,8 @@
 // The drawing kit for the reels: a cartoon character rig (with faces and expressions), scenery, light and effects.
 // Everything is drawn in a 540 x 960 "logical" frame (the page scales it 2x to 1080 x 1920).
-export const W = 540, H = 960;
+// A story with `landscape: true` is rendered at 960 x 540 (1920 x 1080): make.mjs opens the page with ?land=1.
+const LAND = typeof location !== 'undefined' && new URLSearchParams(location.search).get('land') === '1';
+export const W = LAND ? 960 : 540, H = LAND ? 540 : 960;
 export const OL = '#1a1222';                       // the outline colour of every cartoon shape
 export const FONT = '"Nirmala UI", "Mangal", "Segoe UI", sans-serif';
 const TAU = Math.PI * 2;

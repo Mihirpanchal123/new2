@@ -10,10 +10,12 @@ export async function mixSoundtrack({ duration, voice, music, ambience, sfx, see
   const R = rng(seed);
   const master = ac.createDynamicsCompressor(); master.threshold.value = -18; master.ratio.value = 3.5; master.attack.value = 0.008; master.release.value = 0.25;
   const out = ac.createGain(); out.gain.value = 1.45; master.connect(out);
-  const lim = ac.createDynamicsCompressor(); lim.threshold.value = -2.5; lim.knee.value = 0; lim.ratio.value = 20; lim.attack.value = 0.001; lim.release.value = 0.08; out.connect(lim); lim.connect(ac.destination);
+  const lim = ac.createDynamicsCompressor(); lim.threshold.value = music?.ceiling ?? -2.5;   // (music.ceiling: a lower limiter threshold, for true-peak headroom)
+  // music.outFade = [a, b]: everything (music, sfx, reverb tails) fades to silence between a and b - a clean seam for looping reels
+  if (music?.outFade) { out.gain.setValueAtTime(1.45, music.outFade[0]); out.gain.linearRampToValueAtTime(0.0001, music.outFade[1]); } lim.knee.value = 0; lim.ratio.value = 20; lim.attack.value = 0.001; lim.release.value = 0.08; out.connect(lim); lim.connect(ac.destination);
   // reverb (a made-up hall)
   const rev = ac.createConvolver(); rev.buffer = impulse(ac, 3.2, 2.6); const revOut = ac.createGain(); revOut.gain.value = 0.9; rev.connect(revOut); revOut.connect(master);
-  const noiseBuf = (() => { const b = ac.createBuffer(1, SR * 2, SR), d = b.getChannelData(0); for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1; return b; })();
+  const noiseBuf = (() => { const b = ac.createBuffer(1, SR * 2, SR), d = b.getChannelData(0); const nr = rng(90210); for (let i = 0; i < d.length; i++) d[i] = nr() * 2 - 1; return b; })();
   const bus = (gain, wet = 0) => { const g = ac.createGain(); g.gain.value = gain; g.connect(master); if (wet) { const s = ac.createGain(); s.gain.value = wet; g.connect(s); s.connect(rev); } return g; };
   const env = (g, t, a, peak, d, sustain = 0) => { t = Math.max(0, t); peak = Math.max(0.0001, peak || 0); g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(peak, t + a); g.gain.exponentialRampToValueAtTime(Math.max(0.0001, sustain), t + a + d); };
   const noise = (t0, dur, dest, { type = 'lowpass', f = 1000, f2 = null, q = 0.7, gain = 0.5, a = 0.005, rate = 1 } = {}) => {
@@ -51,10 +53,10 @@ export async function mixSoundtrack({ duration, voice, music, ambience, sfx, see
   // dynamics: quiet sections, the swell before the twist, the drop after it
   const dyn = ac.createGain(); dyn.gain.setValueAtTime(0.0001, 0); dyn.gain.exponentialRampToValueAtTime(1, M.attack ?? 2.5);
   for (const [t, v, k] of (M.dyn || [])) dyn.gain.setTargetAtTime(Math.max(v, 0.0001), t, k || 0.6);
-  dyn.gain.setTargetAtTime(M.loop ? 0.35 : 0.0001, duration - (M.loop ? 1.2 : 1.8), 0.5);   // a looping reel keeps some music to the last frame
+  if (M.end !== false) dyn.gain.setTargetAtTime(M.loop ? 0.35 : 0.0001, duration - (M.loop ? 1.2 : 1.8), 0.5);   // a looping reel keeps some music to the last frame
   dyn.connect(mBus);
   const sc = SCALES[M.scale] || SCALES.minor, deg = d => M.root + sc[((d % 7) + 7) % 7] + 12 * Math.floor(d / 7);
-  const nChords = Math.ceil(duration / M.chord) + 1;
+  const nChords = M.style === 'chip' ? 0 : Math.ceil(duration / M.chord) + 1;   // chip: no pads (see below)
   for (let i = 0; i < nChords; i++) {
     const t = i * M.chord, d = M.prog[i % M.prog.length], notes = [deg(d), deg(d + 2), deg(d + 4), deg(d + 7)];
     // pad
@@ -76,6 +78,40 @@ export async function mixSoundtrack({ duration, voice, music, ambience, sfx, see
       }
     }
     if (M.pulse) { for (let k = 0; k < 4; k++) { const nt = t + k * M.chord / 4; tone(nt, 0.35, dyn, { f: midi(deg(d) - 12), type: 'triangle', gain: 0.07 }); } }
+  }
+
+  // ---- chiptune (music.style 'chip', for the pixel-art reels): square arps, triangle bass and noise drums on a bar grid.
+  // music.sections = [{ from, to, prog, arp, bass, drums, drumsFrom, hats16, pad, lead }]: each section starts its own grid
+  // at `from` (so a big moment can restart the music on the beat); 0 switches a part off, a number scales it
+  // (pad and lead are off unless given). The lead is a 4-bar motif on chord tones (the same every 4 bars: catchy).
+  if (M.style === 'chip') {
+    const lp = ac.createBiquadFilter(); lp.type = 'lowpass'; lp.frequency.value = M.bright ?? 3800; lp.Q.value = 0.5; lp.connect(dyn);
+    const beat = 60 / (M.bpm || 120), bar = beat * 4;
+    const PATS = [[1, 0, 1, 1, 0, 1, 0, 0], [1, 0, 0, 1, 0, 1, 1, 0], [1, 1, 0, 1, 0, 0, 1, 0], [1, 0, 1, 0, 1, 0, 0, 0]];
+    const motif = seed => { const r = rng(seed), out = []; for (let b = 0; b < 4; b++) { let idx = 1 + Math.floor(r() * 3); out.push(PATS[b].map((on, k) => { if (!on) return null; if (b === 3 && k === 4) return 0; idx = Math.max(0, Math.min(6, idx + [-1, 0, 1, 1, 2, -2, -1][Math.floor(r() * 7)])); return idx; })); } return out; }, MOTIF = motif(M.melodySeed || 91);
+    for (const S2 of (M.sections || [{ from: 0, to: duration }])) {
+      const prog = S2.prog || M.prog, to = Math.min(S2.to ?? duration, duration), sh = S2.shift || 0, MOT = S2.melodySeed ? motif(S2.melodySeed) : MOTIF;
+      for (let b = 0; S2.from + b * bar < to; b++) {
+        const t0 = S2.from + b * bar, d = prog[b % prog.length], chord = [deg(d) + sh, deg(d + 2) + sh, deg(d + 4) + sh];
+        if (S2.pad) for (const n of chord) tone(t0, bar * 0.9, lp, { f: midi(n + 12), type: 'triangle', gain: 0.02 * S2.pad, a: 0.25 });
+        if (S2.lead) {
+          const ladder = [0, 2, 4, 7, 9, 11, 14].map(x => deg(d + x) + 12 + sh);
+          MOT[b % 4].forEach((ix, k) => { if (ix == null) return; const t = t0 + k * beat / 2; if (t >= to) return; const f = midi(ladder[ix]);
+            tone(t, beat * 0.42, lp, { f, type: 'square', gain: 0.03 * S2.lead, a: 0.004 }); tone(t, beat * 0.5, lp, { f: f * 2, type: 'sine', gain: 0.012 * S2.lead, a: 0.004 });
+            if (t + beat * 0.75 < to) tone(t + beat * 0.75, beat * 0.4, lp, { f, type: 'square', gain: 0.012 * S2.lead, a: 0.004 }); });
+        }
+        for (let k = 0; k < 16; k++) {
+          const t = t0 + k * beat / 4; if (t >= to) break;
+          if (S2.arp !== 0) tone(t, beat * 0.22, lp, { f: midi(chord[k % 3] + 12 + (k % 8 >= 6 ? 12 : 0)), type: 'square', gain: 0.022 * (S2.arp ?? 1), a: 0.003 });
+          if (k % 2 === 0 && S2.bass !== 0) tone(t, beat * 0.42, lp, { f: midi(deg(d) + sh - 12 + (k % 8 === 4 ? 12 : 0)), type: 'triangle', gain: 0.16 * (S2.bass ?? 1), a: 0.004 });
+          if (S2.drums === 0 || (S2.drumsFrom != null && t < S2.drumsFrom)) continue;
+          const dg = S2.drums ?? 1;
+          if (k % 8 === 0 || k === 10) tone(t, 0.22, dyn, { f: 160, f2: 42, gain: 0.55 * dg });                                   // kick
+          if (k % 8 === 4) { noise(t, 0.13, dyn, { type: 'bandpass', f: 1900, q: 0.8, gain: 0.22 * dg, a: 0.002 }); tone(t, 0.08, dyn, { f: 200, f2: 140, type: 'triangle', gain: 0.12 * dg }); }   // snare
+          if (k % 2 === 1 || S2.hats16) noise(t, 0.03, dyn, { type: 'highpass', f: 7000, gain: (k % 2 ? 0.07 : 0.035) * dg, a: 0.001 });   // hats
+        }
+      }
+    }
   }
 
   // ---- the ambient bed
@@ -105,7 +141,7 @@ export async function mixSoundtrack({ duration, voice, music, ambience, sfx, see
   }
 
   // ---- sound effects
-  const fx = bus(0.9, 0.22);
+  let fx = bus(0.9, 0.22);   // (swapped for a stereo panner while an effect with o.pan is made)
   function SFXsteps(t, o, run) { const n = o.n || 6, gap = o.gap || (run ? 0.26 : 0.5); for (let i = 0; i < n; i++) { const tt = t + i * gap; noise(tt, 0.07, fx, { type: 'lowpass', f: o.f || 700, gain: (o.gain || 0.35) * (i % 2 ? 0.8 : 1) }); tone(tt, 0.08, fx, { f: 90, f2: 60, gain: (o.gain || 0.35) * 0.5 }); } }
   const SFX = {
     boom: (t, o) => { tone(t, o.dur || 2.2, fx, { f: 75, f2: 28, gain: o.gain || 0.9 }); noise(t, 1.2, fx, { type: 'lowpass', f: 400, f2: 60, gain: (o.gain || 0.9) * 0.6 }); },
@@ -161,12 +197,59 @@ export async function mixSoundtrack({ duration, voice, music, ambience, sfx, see
     scrape: (t, o) => { const d = o.dur || 0.9; noise(t, d, fx, { type: 'bandpass', f: 600, f2: 900, q: 2.5, gain: o.gain || 0.3, a: 0.05 }); for (let k = 0; k < d / 0.07; k++) noise(t + k * 0.07 + R() * 0.03, 0.03, fx, { type: 'bandpass', f: 1400 + R() * 900, q: 3, gain: (o.gain || 0.3) * 0.4, a: 0.002 }); },
     sob: (t, o) => { const d = o.dur || 2.4, g0 = o.gain || 0.08; for (let tt = t; tt < t + d; tt += 0.55 + R() * 0.35) { const n = 2 + (R() * 3 | 0); for (let k = 0; k < n; k++) { const s = tt + k * 0.13, f0 = 520 + R() * 120; tone(s, 0.12, fx, { f: f0, f2: f0 * 0.82, type: 'triangle', gain: g0 * 0.55, a: 0.02 }); noise(s, 0.11, fx, { type: 'bandpass', f: 1500, q: 1.5, gain: g0 * 0.6, a: 0.02 }); } noise(tt + n * 0.13 + 0.05, 0.32, fx, { type: 'bandpass', f: 900, f2: 1600, q: 1, gain: g0 * 0.7, a: 0.15 }); } },
     hum: (t, o) => { const d = o.dur || 3; for (const fr of [100, 200, 300]) tone(t, d, fx, { f: fr, gain: (o.gain || 0.03) / (fr / 100), a: 0.05 }); },
+    // the pixel merge reel (smerge1): a tiny drop blip, a musical merge pop (o.f = pitch), a soft bonk for bumps
+    blip: (t, o) => tone(t, 0.05, fx, { f: o.f || 1400, f2: (o.f || 1400) * 0.7, type: 'square', gain: o.gain || 0.025, a: 0.002 }),
+    mpop: (t, o) => { const f = o.f || 660, g = o.gain || 0.2; tone(t, 0.07, fx, { f: f * 0.6, f2: f * 1.5, gain: g, a: 0.002 }); tone(t + 0.01, 0.24, fx, { f, type: 'triangle', gain: g * 0.8, a: 0.003 }); tone(t + 0.01, 0.12, fx, { f: f * 2, type: 'square', gain: g * 0.1, a: 0.003 }); },
+    // smerge1 v2: the merge = a bubbly upward bloop + a ringing note and its fifth + a glittery arpeggio above it (longer for
+    // bigger tiers and combos) + the fizz of the bubble bursting + a sub thump for the big ones
+    merge: (t, o) => {
+      const f = o.f || 660, g = o.gain || 0.25, tier = o.tier || 2;
+      tone(t, 0.09, fx, { f: f * 0.45, f2: f * 1.05, gain: g * 0.9, a: 0.002 });
+      tone(t + 0.012, 0.42, fx, { f, type: 'triangle', gain: g * 0.7, a: 0.003 });
+      tone(t + 0.012, 0.3, fx, { f: f * 1.5, gain: g * 0.26, a: 0.003 });
+      [2, 3, 4, 6].slice(0, Math.min(4, 1 + Math.floor(tier / 2) + (o.chain ? 1 : 0))).forEach((m, i) => tone(t + 0.04 + i * 0.035, 0.22, fx, { f: f * m, gain: g * 0.12, a: 0.002 }));
+      noise(t, 0.07, fx, { type: 'bandpass', f: 4500, f2: 2500, q: 1.4, gain: g * 0.25, a: 0.002 });
+      if (tier >= 5) tone(t, 0.25, fx, { f: 140, f2: 55, gain: g * 0.14 * (tier - 3), a: 0.003 });
+    },
+    plip: (t, o) => { const f = o.f || 900; tone(t, 0.06, fx, { f, f2: f * 1.9, gain: o.gain || 0.04, a: 0.002 }); tone(t + 0.03, 0.05, fx, { f: f * 2, gain: (o.gain || 0.04) * 0.3, a: 0.002 }); },
+    levelup: (t, o) => { const r0 = o.root || 72; [0, 4, 7, 12, 16].forEach((n, i) => { tone(t + i * 0.055, 0.16, fx, { f: midi(r0 + n), type: 'square', gain: 0.035 * (o.gain || 1), a: 0.003 }); tone(t + i * 0.055, 0.3, fx, { f: midi(r0 + n + 12), gain: 0.03 * (o.gain || 1), a: 0.003 }); }); },
+    bonk: (t, o) => { tone(t, 0.12, fx, { f: o.f || 240, f2: (o.f || 240) * 0.55, type: 'triangle', gain: o.gain || 0.08, a: 0.002 }); noise(t, 0.03, fx, { type: 'lowpass', f: 1200, gain: (o.gain || 0.08) * 0.6, a: 0.001 }); },
+    // smerge2 (v3): merges in three weights, a collision tick, a level fanfare, the dragon reveal chord, wing flaps, a roar
+    merge3: (t, o) => {
+      const f = o.f || 660, g = o.gain || 0.25, tier = o.tier || 2, semi = n => f * Math.pow(2, n / 12);
+      if (tier <= 3) {                                  // small: a soft pop, a quick note, two glints
+        tone(t, 0.06, fx, { f: f * 0.5, f2: f * 1.15, gain: g * 0.85, a: 0.002 });
+        tone(t + 0.01, 0.24, fx, { f, type: 'triangle', gain: g * 0.6, a: 0.003 });
+        [3, 4].forEach((m, i) => tone(t + 0.035 + i * 0.03, 0.08, fx, { f: f * m, gain: g * 0.09, a: 0.002 }));
+        noise(t, 0.04, fx, { type: 'bandpass', f: 5200, q: 1.5, gain: g * 0.18, a: 0.001 });
+      } else if (tier <= 5) {                           // medium: bloop + note and fifth + a rising chip arpeggio + a deeper click
+        tone(t, 0.09, fx, { f: f * 0.42, f2: f * 1.05, gain: g * 0.9, a: 0.002 });
+        tone(t + 0.012, 0.45, fx, { f, type: 'triangle', gain: g * 0.65, a: 0.003 }); tone(t + 0.012, 0.32, fx, { f: semi(7), gain: g * 0.25, a: 0.003 });
+        [0, 4, 7, 12].forEach((n, i) => tone(t + 0.05 + i * 0.045, 0.09, fx, { f: semi(n + 12), type: 'square', gain: g * 0.07, a: 0.002 }));
+        noise(t, 0.05, fx, { type: 'lowpass', f: 1800, gain: g * 0.35, a: 0.001 });
+        tone(t, 0.22, fx, { f: 120, f2: 50, gain: g * (tier === 5 ? 0.5 : 0.25), a: 0.002 });
+      } else {                                          // heavy: a sub impact, a struck chord, a shimmer two octaves up, sparkles
+        tone(t, 0.5, fx, { f: 130, f2: 38, gain: g * 0.9, a: 0.002 }); noise(t, 0.3, fx, { type: 'lowpass', f: 2600, f2: 300, gain: g * 0.45, a: 0.002 });
+        [0, 4, 7, 12].forEach((n, i) => tone(t + 0.02 + i * 0.018, 0.95, fx, { f: semi(n), type: 'triangle', gain: g * 0.3, a: 0.004 }));
+        [0, 4, 7, 12, 16, 19, 24].forEach((n, i) => tone(t + 0.06 + i * 0.034, 0.12, fx, { f: semi(n + 12), type: 'square', gain: g * 0.055, a: 0.002 }));
+        for (let i = 0; i < 8; i++) tone(t + 0.05 + R() * 0.4, 0.3, fx, { f: 2600 + R() * 3600, gain: g * 0.05, a: 0.002 });
+      }
+      if (o.chain) tone(t + 0.09, 0.18, fx, { f: semi(12 + 2 * Math.min(4, o.chain)), type: 'square', gain: g * 0.06, a: 0.002 });
+    },
+    tick: (t, o) => { const f = o.f || 900; tone(t, 0.035, fx, { f, f2: f * 0.7, type: 'triangle', gain: o.gain || 0.05, a: 0.001 }); noise(t, 0.012, fx, { type: 'highpass', f: 3000, gain: (o.gain || 0.05) * 0.5, a: 0.0008 }); },
+    fanfare: (t, o) => { const r0 = o.root || 72, g = o.gain || 1; [[0, 0, 0.1], [4, 0.09, 0.1], [7, 0.18, 0.1], [12, 0.3, 0.55]].forEach(([n, dt, d]) => { tone(t + dt, d, fx, { f: midi(r0 + n), type: 'square', gain: 0.04 * g, a: 0.003 }); tone(t + dt, d + 0.2, fx, { f: midi(r0 + n - 12), type: 'triangle', gain: 0.06 * g, a: 0.003 }); }); tone(t + 0.3, 0.8, fx, { f: midi(r0 + 19), gain: 0.025 * g, a: 0.01 }); },
+    reveal: (t, o) => { const r0 = o.root || 60, g = o.gain || 1;
+      [0, 7, 12, 16, 19, 24].forEach((n, i) => { tone(t + i * 0.015, 3.2, fx, { f: midi(r0 + n), type: 'triangle', gain: 0.07 * g, a: 0.01 }); tone(t + i * 0.015, 2.2, fx, { f: midi(r0 + n + 12), type: 'square', gain: 0.012 * g, a: 0.01 }); });
+      tone(t, 3.5, fx, { f: midi(r0 - 12), type: 'sine', gain: 0.2 * g, a: 0.01 }); noise(t, 1.8, fx, { type: 'bandpass', f: 3000, f2: 900, q: 0.8, gain: 0.08 * g, a: 0.05 }); },
+    shimmer: (t, o) => { const d = o.dur || 0.8, g = o.gain || 1; tone(t, d, fx, { f: 900, f2: 2400, gain: 0.025 * g, a: d * 0.5 }); for (let i = 0; i < 6; i++) tone(t + i * d / 6, 0.3, fx, { f: 2200 + R() * 2800, gain: 0.02 * g, a: 0.003 }); },
+    wingflap: (t, o) => { for (let i = 0; i < (o.n || 1); i++) { const tt = t + i * (o.gap || 0.32); noise(tt, 0.16, fx, { type: 'bandpass', f: 700, f2: 180, q: 0.9, gain: o.gain || 0.3, a: 0.03 }); tone(tt + 0.04, 0.14, fx, { f: 95, f2: 55, gain: (o.gain || 0.3) * 0.6, a: 0.01 }); } },
+    roar: (t, o) => { const d = o.dur || 1.2, g = o.gain || 1; SFX.growl(t, { dur: d }); noise(t, d, fx, { type: 'bandpass', f: 380, f2: 260, q: 1.6, gain: 0.18 * g, a: 0.08 }); tone(t, d * 0.8, fx, { f: 92, f2: 70, type: 'sawtooth', gain: 0.05 * g, a: 0.06 }); },
     impact: (t, o) => { tone(t, 0.45, fx, { f: 110, f2: 40, gain: o.gain || 0.6 }); noise(t, 0.2, fx, { type: 'lowpass', f: 3000, f2: 300, gain: (o.gain || 0.6) * 0.6, a: 0.002 }); noise(t - 0.25, 0.25, fx, { type: 'bandpass', f: 600, f2: 3000, q: 1, gain: 0.12, a: 0.22 }); },
   };
 
-  for (const e of (sfx || [])) { const [t, name, o = {}] = e; if (t < 0 || t > duration) continue; try { (SFX[name] || (() => console.log('[reel] no sfx ' + name)))(t, o); } catch (err) { console.log('[reel] sfx ' + name + ' skipped: ' + err.message); } }
+  for (const e of (sfx || [])) { const [t, name, o = {}] = e; if (t < 0 || t > duration) continue; const base = fx; if (o.pan) { const pn = ac.createStereoPanner(); pn.pan.value = Math.max(-1, Math.min(1, o.pan)); pn.connect(base); fx = pn; } try { (SFX[name] || (() => console.log('[reel] no sfx ' + name)))(t, o); } catch (err) { console.log('[reel] sfx ' + name + ' skipped: ' + err.message); } fx = base; }
 
   const buf = await ac.startRendering();
   return buf;
 }
-function impulse(ac, secs, decay) { const n = ac.sampleRate * secs, b = ac.createBuffer(2, n, ac.sampleRate); for (let ch = 0; ch < 2; ch++) { const d = b.getChannelData(ch); for (let i = 0; i < n; i++) d[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / n, decay) * (i < 200 ? i / 200 : 1); } return b; }
+function impulse(ac, secs, decay) { const n = ac.sampleRate * secs, b = ac.createBuffer(2, n, ac.sampleRate), nr = rng(4242); for (let ch = 0; ch < 2; ch++) { const d = b.getChannelData(ch); for (let i = 0; i < n; i++) d[i] = (nr() * 2 - 1) * Math.pow(1 - i / n, decay) * (i < 200 ? i / 200 : 1); } return b; }

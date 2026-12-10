@@ -42,7 +42,7 @@ async function build(story, vo) {
       const rate = lines[k].fx?.rate || 1;
       // wordTimes: a line can correct the voice's word timestamps (seconds from the line start, one per word) when they are off
       const words = (lines[k].wordTimes ? (v.words || []).map((w, j) => ({ ...w, t: lines[k].wordTimes[j] ?? w.t })) : (v.words || [])).map(w => shift ? { ...w, t: Math.max(0, w.t - shift) } : w);
-      L.push({ fx: lines[k].fx, a, b: a + buf.duration / rate, text: lines[k].text.replace(/\s*\|{1,3}\s*/g, ' ').trim(), words, buf, voice: lines[k].voice || 'nar' });
+      L.push({ fx: lines[k].fx, a, b: a + buf.duration / rate, sub: !!lines[k].sub, text: (lines[k].sub ?? lines[k].text).replace(/\s*\|{1,3}\s*/g, ' ').trim(), words, buf, voice: lines[k].voice || 'nar' });
       at = a + buf.duration / rate + (lines[k].gap ?? s.gap ?? 0.3);
     }
     const dur = Math.max(s.min ?? 2.5, (L.length ? L[L.length - 1].b : 0) + (s.tail ?? 0.45));
@@ -73,7 +73,7 @@ function chunks(line, T0, st = {}) {
   const words = line.text.replace(/\*/g, '').split(/\s+/).filter(Boolean);
   const hot = new Set(); line.text.split(/\s+/).forEach((w, i) => { if (/^\*.*\*[^\s]*$/.test(w) || /^\*/.test(w)) hot.add(i); });
   // align the spoken word boundaries with the written words
-  const B = (line.words || []).map(b => ({ ...b, core: b.w.replace(/[^ऀ-ॿ\w]/g, '') }));
+  const B = (line.sub ? [] : (line.words || [])).map(b => ({ ...b, core: b.w.replace(/[^ऀ-ॿ\w]/g, '') }));
   const times = new Array(words.length).fill(null); let j = 0;
   for (let i = 0; i < words.length && j < B.length; i++) {
     let core = words[i].replace(/[^ऀ-ॿ\w]/g, ''); if (!core) continue;
@@ -81,6 +81,7 @@ function chunks(line, T0, st = {}) {
     if (k < B.length && k < j + 4) { times[i] = B[k].t; j = k + 1; let rest = core.slice(B[k].core.length); while (rest && j < B.length && B[j].core && rest.startsWith(B[j].core)) { rest = rest.slice(B[j].core.length); j++; } }
   }
   const dur = line.b - line.a;
+  if (times.every(x => x == null) && words.length) { const wt = words.map(w => w.replace(/[^\p{L}\p{N}]/gu, '').length + 1.5), tot = wt.reduce((a, b) => a + b, 0); let acc = 0; const lead = Math.min(0.12, dur * 0.05); words.forEach((w, i) => { times[i] = lead + (dur * 0.94 - lead) * acc / tot; acc += wt[i]; }); }
   for (let i = 0; i < words.length; i++) if (times[i] == null) { // fill the gaps proportionally
     let p = i - 1; while (p >= 0 && times[p] == null) p--; let n = i + 1; while (n < words.length && times[n] == null) n++;
     const ta = p >= 0 ? times[p] : 0, tb = n < words.length ? times[n] : dur * 0.97; times[i] = ta + (tb - ta) * (i - p) / (n - p);
@@ -114,9 +115,10 @@ function drawSubs(c, subs, T, Y = SUB.y, st = {}) {
   const ch = subs.find(s => T >= s.a && T < s.b); if (!ch) return;
   if (st.mode === 'chalk') return chalkSubs(c, ch, T, Y, st);
   if (!ch.layout) { // rows of words, centred
-    c.font = `800 ${SUB.size}px ${FONT}`; const space = c.measureText(' ').width; const rows = [[]]; let rw = 0;
-    for (const w of ch.words) { const ww = c.measureText(w.w).width; if (rw && rw + space + ww > SUB.max) { rows.push([]); rw = 0; } rows[rows.length - 1].push({ ...w, ww }); rw += (rw ? space : 0) + ww; }
-    ch.layout = rows.map((r, ri) => { const tw = r.reduce((s, w) => s + w.ww, 0) + space * (r.length - 1); let x = SUB.x - tw / 2; return r.map(w => { const o = { ...w, x: x + w.ww / 2, y: Y + (ri - (rows.length - 1) / 2) * SUB.size * 1.42 }; x += w.ww + space; return o; }); }).flat();
+    const SZ = st.size || SUB.size, MX = st.max || SUB.max, SX = st.x ?? SUB.x, SF0 = st.font || FONT, SW = st.weight || 800;
+    c.font = `${SW} ${SZ}px ${SF0}`; const space = c.measureText(' ').width; const rows = [[]]; let rw = 0;
+    for (const w of ch.words) { const ww = c.measureText(w.w).width; if (rw && rw + space + ww > MX) { rows.push([]); rw = 0; } rows[rows.length - 1].push({ ...w, ww }); rw += (rw ? space : 0) + ww; }
+    ch.layout = rows.map((r, ri) => { const tw = r.reduce((s, w) => s + w.ww, 0) + space * (r.length - 1); let x = SX - tw / 2; return r.map(w => { const o = { ...w, x: x + w.ww / 2, y: Y + (ri - (rows.length - 1) / 2) * SZ * 1.32 }; x += w.ww + space; return o; }); }).flat();
   }
   const fadeOut = clamp((ch.b - T) / 0.18);
   c.save(); c.textAlign = 'center'; c.textBaseline = 'middle'; c.lineJoin = 'round';
@@ -126,7 +128,7 @@ function drawSubs(c, subs, T, Y = SUB.y, st = {}) {
     const pop = age < 0.16 ? ease.back(age / 0.16) : 1, active = T < next(i) && age < 0.9;
     const s = (0.55 + 0.45 * pop) * (active ? 1.1 : 1);
     c.save(); c.translate(w.x, w.y - (1 - pop) * 10); c.scale(s, s); c.globalAlpha = clamp(pop * 1.4) * fadeOut;
-    c.font = `800 ${SUB.size}px ${FONT}`;
+    c.font = `${st.weight || 800} ${st.size || SUB.size}px ${st.font || FONT}`;
     c.fillStyle = st.shadow || 'rgba(0,0,0,0.5)'; c.fillText(w.w, 1.5, 3.5);
     c.strokeStyle = st.ol || OL; c.lineWidth = st.olw || 8; c.strokeText(w.w, 0, 0);
     c.fillStyle = active ? (st.active || '#ffd84a') : w.hot ? (st.hot || '#ffb3a1') : (st.fill || '#ffffff'); c.fillText(w.w, 0, 0);

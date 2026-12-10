@@ -20,6 +20,14 @@ export const WINNERS = {
   24: '@winner.handle',   // #23's winner (T5 samosa triangles)
   25: '@winner.handle',   // #24's winner (T6 gears)
   26: '@winner.handle',   // #25's winner (T7 paper folding)
+  // Season 4 (scripts/riddles-ek-mauka-s4.md). Suggested posting order is 31 → 28 → 29 → 27 → 30 → 32, so each handle is
+  // the winner of whichever reel was POSTED just before this one.
+  27: '@winner.handle',   // Zeno: chacha vs kachhua
+  28: '@winner.handle',   // carrom split
+  29: '@winner.handle',   // Leibniz dice
+  30: '@winner.handle',   // gold chain balance
+  31: '@winner.handle',   // 7 bridges (Königsberg)
+  32: '@winner.handle',   // Ramanujan's gali
 };
 
 // ---------------------------------------------------------------- the shared script (voIds: #15's takes, voiced once)
